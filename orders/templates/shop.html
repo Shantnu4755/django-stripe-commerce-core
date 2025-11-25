@@ -1,0 +1,250 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Mini Store — Buy & Orders</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://js.stripe.com/v3/"></script>
+  <style>
+    :root{ --card: #fff; --muted:#666; --accent:#2b7cff; font-family:Inter,system-ui,Arial;}
+    body{background:#f4f6f8;margin:0;padding:24px;}
+    .container{max-width:1100px;margin:0 auto;}
+    header{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;}
+    .brand{font-weight:700;font-size:20px;}
+    .layout{display:grid;grid-template-columns:1fr 360px;gap:20px;}
+    .card{background:var(--card);padding:16px;border-radius:12px;box-shadow:0 6px 18px rgba(15,23,42,0.06);}
+    .products {display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;}
+    .product {display:flex;flex-direction:column;gap:8px;}
+    .product h4{margin:0;font-size:16px;}
+    .price{font-weight:700;}
+    .qty{width:70px;}
+    .cart-items{max-height:400px;overflow:auto;margin-top:8px;}
+    .orders-list{margin-top:12px;}
+    .btn {background:var(--accent);color:white;padding:8px 12px;border-radius:8px;border:0;cursor:pointer;}
+    .btn:disabled{opacity:.6}
+    .small-muted{font-size:13px;color:var(--muted)}
+    #card-element{padding:12px;border:1px solid #e6e9ee;border-radius:8px}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">MiniStore — <span class="small-muted">like Amazon / Flipkart (demo)</span></div>
+      <div>
+        <button id="refreshBtn" class="btn">Refresh Products</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- left: product grid -->
+      <div>
+        <div class="card">
+          <h3>Products</h3>
+          <div id="products" class="products"></div>
+        </div>
+
+        <div class="card" style="margin-top:12px;">
+          <h3>My Orders</h3>
+          <div id="orders" class="orders-list"></div>
+        </div>
+      </div>
+
+      <!-- right: cart & checkout -->
+      <aside>
+        <div class="card">
+          <h3>Your Cart</h3>
+          <div id="cartItems" class="cart-items small-muted">Cart is empty</div>
+          <div style="margin-top:12px;">
+            <div class="small-muted">Subtotal: <strong id="subtotal">₹0.00</strong></div>
+            <div style="margin-top:10px;">
+              <button id="checkoutBtn" class="btn" disabled>Proceed to Pay</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="paymentCard" class="card" style="margin-top:12px;display:none;">
+          <h4>Card details</h4>
+          <div id="card-element"></div>
+          <div style="margin-top:10px;">
+            <button id="confirmPaymentBtn" class="btn">Confirm Payment</button>
+          </div>
+          <div id="paymentStatus" class="small-muted" style="margin-top:8px;"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+<script>
+const STRIPE_PUBLISHABLE_KEY = "pk_test_REPLACE"; // replace on render
+const stripe = Stripe(STRIPE_PUBLISHABLE_KEY);
+let elements, card;
+let catalog = [];
+let cart = {}; // product_id -> qty
+let currentOrderId = null;
+let clientSecret = null;
+
+// util
+function centsToDisplay(cents){ return (cents/100).toFixed(2); }
+function currencySymbol(){ return "₹"; } // change per currency if needed
+
+async function fetchProducts(){
+  const res = await fetch("/api/products/");
+  catalog = await res.json();
+  renderProducts();
+}
+
+function renderProducts(){
+  const el = document.getElementById("products");
+  el.innerHTML = "";
+  catalog.forEach(p=>{
+    const d = document.createElement("div");
+    d.className = "product card";
+    d.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+        <div>
+          <h4>${p.name}</h4>
+          <div class="small-muted">${p.description || ""}</div>
+        </div>
+        <div class="price">${currencySymbol()} ${centsToDisplay(p.price_cents)}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+        <input type="number" min="0" value="0" data-product-id="${p.id}" class="qty" />
+        <button class="btn addBtn" data-product-id="${p.id}">Add</button>
+      </div>`;
+    el.appendChild(d);
+  });
+
+  // attach handlers
+  document.querySelectorAll(".addBtn").forEach(b=>{
+    b.addEventListener("click", (e)=>{
+      const pid = b.getAttribute("data-product-id");
+      const qtyEl = document.querySelector(`input[data-product-id="${pid}"]`);
+      const qty = Math.max(0, Number(qtyEl.value || 0));
+      if(qty<=0){ alert("Enter quantity > 0"); return; }
+      addToCart(pid, qty);
+      qtyEl.value = 0;
+    });
+  });
+}
+
+// cart functions
+function addToCart(productId, qty=1){
+  cart[productId] = (cart[productId] || 0) + qty;
+  renderCart();
+}
+
+function removeFromCart(productId){
+  delete cart[productId];
+  renderCart();
+}
+
+function renderCart(){
+  const el = document.getElementById("cartItems");
+  el.innerHTML = "";
+  const ids = Object.keys(cart);
+  if(ids.length===0){ el.innerHTML = "Cart is empty"; document.getElementById("checkoutBtn").disabled=true; document.getElementById("subtotal").innerText = currencySymbol()+"0.00"; return; }
+  let subtotal = 0;
+  ids.forEach(id=>{
+    const p = catalog.find(x=>x.id===id);
+    const qty = cart[id];
+    const line = p.price_cents * qty;
+    subtotal += line;
+    const row = document.createElement("div");
+    row.style.display = "flex";
+    row.style.justifyContent = "space-between";
+    row.style.marginBottom = "8px";
+    row.innerHTML = `<div>${p.name} × ${qty} <div class="small-muted">(${p.sku || ""})</div></div>
+                     <div>${currencySymbol()} ${centsToDisplay(line)} <div style="margin-top:6px;"><button class="btn removeBtn" data-product-id="${id}">Remove</button></div></div>`;
+    el.appendChild(row);
+  });
+  document.getElementById("subtotal").innerText = currencySymbol()+centsToDisplay(subtotal);
+  document.getElementById("checkoutBtn").disabled = false;
+
+  document.querySelectorAll(".removeBtn").forEach(b=>{
+    b.addEventListener("click", ()=> removeFromCart(b.getAttribute("data-product-id")));
+  });
+}
+
+// checkout
+document.getElementById("checkoutBtn").addEventListener("click", async ()=>{
+  const items = Object.entries(cart).map(([product_id, quantity]) => ({ product_id, quantity }));
+  const res = await fetch("/api/checkout/create-payment-intent/", {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ items, currency: "usd", client_reference_id: "web:demo" })
+  });
+  if(!res.ok){ const e = await res.json(); alert("Checkout error: "+(e.detail||JSON.stringify(e))); return; }
+  const json = await res.json();
+  currentOrderId = json.order_id;
+  clientSecret = json.client_secret;
+  mountStripeCard();
+  document.getElementById("paymentCard").style.display = "block";
+  window.scrollTo({ top: document.body.scrollHeight, behavior:"smooth" });
+});
+
+function mountStripeCard(){
+  if(!elements) elements = stripe.elements();
+  if(card) card.unmount();
+  card = elements.create("card");
+  card.mount("#card-element");
+  document.getElementById("paymentStatus").innerText = "";
+}
+
+// confirm payment
+document.getElementById("confirmPaymentBtn").addEventListener("click", async ()=>{
+  document.getElementById("confirmPaymentBtn").disabled = true;
+  const result = await stripe.confirmCardPayment(clientSecret, { payment_method: { card } });
+  if(result.error){
+    document.getElementById("paymentStatus").innerText = result.error.message;
+    document.getElementById("confirmPaymentBtn").disabled = false;
+    return;
+  }
+  // Payment succeeded client side — final state is set by webhook.
+  document.getElementById("paymentStatus").innerText = "Payment succeeded client-side. Finalizing...";
+  await pollOrderStatus(currentOrderId, 12, 1500);
+  await loadOrders();
+  clearCart();
+  document.getElementById("paymentCard").style.display = "none";
+});
+
+async function pollOrderStatus(orderId, tries=8, intervalMs=1500){
+  for(let i=0;i<tries;i++){
+    const r = await fetch(`/api/orders/?page_size=50`);
+    const j = await r.json();
+    const found = j.results.find(o=> o.id === orderId );
+    if(found && found.status === "PAID"){ return true; }
+    await new Promise(res=>setTimeout(res, intervalMs));
+  }
+  return false;
+}
+
+function clearCart(){ cart = {}; renderCart(); }
+
+// orders
+async function loadOrders(){
+  const res = await fetch("/api/orders/?page_size=20");
+  const j = await res.json();
+  const out = document.getElementById("orders");
+  out.innerHTML = "";
+  j.results.forEach(o=>{
+    const d = document.createElement("div");
+    d.className = "card";
+    d.style.marginBottom = "8px";
+    d.innerHTML = `<div style="display:flex;justify-content:space-between">
+      <div><strong>Order ${o.id.slice(0,8)}</strong><div class="small-muted">${new Date(o.created_at).toLocaleString()}</div></div>
+      <div style="text-align:right"><div>${o.status}</div><div class="small-muted">${currencySymbol()} ${centsToDisplay(o.total_amount_cents)}</div></div>
+      </div>
+      <div style="margin-top:8px;">
+        ${o.items.map(it=>`<div class="small-muted">${it.product.name} × ${it.quantity} — ${currencySymbol()} ${centsToDisplay(it.line_total_cents)}</div>`).join("")}
+      </div>`;
+    out.appendChild(d);
+  });
+}
+
+// initial load
+document.getElementById("refreshBtn").addEventListener("click", ()=> fetchProducts());
+fetchProducts();
+loadOrders();
+</script>
+</body>
+</html>
